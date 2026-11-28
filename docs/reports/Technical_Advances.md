@@ -283,3 +283,104 @@ Evaluar todos sobre exactamente las mismas imágenes de validación y guardar pr
 - La figura 2 (panel B, barrido de LR) compara E06/E07 (batch 4, 10 épocas) con E08 (batch 8, 80 épocas), así que no aísla el efecto del learning rate.
 - El docstring de `compare_runs.py` indica `src.neuralNetwork.analysis.compare_runs`, pero el módulo importa de `src.analysis_nn`. Comando correcto: `python -m src.analysis_nn.compare_runs outputs_nn/resnet18`.
 - Los errores "mejores" por run no deben presentarse como un único modelo.
+
+
+Perfecto. Con los tres códigos ya podemos definir la validación del primer repositorio sin hacer suposiciones sobre cómo se generan las poses.
+
+El flujo que vamos a verificar es:
+
+**COLMAP&#x20;**`images.txt`
+
+Pose original W2C: \\(R\_{w2c}, t\_{w2c}\\)
+
+`align_colmap_to_flu.py`
+
+Recupera centro de cámara y convierte orientación a cuerpo FLU C2W
+
+`poses_drone_FLU.csv`
+
+Posición y quaternion C2W en FLU
+
+`validate_poses.py`
+
+Diagnóstico de calidad; no transforma las poses
+
+`pose_validation_all.csv`
+
+Mismas poses, con estados y diagnósticos adicionales
+
+`split_dataset.py`
+
+Filtra por estado, asigna train/val y conserva las poses
+
+`dataset/v2_3/poses_split.csv`
+
+Poses finales C2W en FLU para el siguiente repositorio
+
+## **1. Primera revisión:&#x20;**`align_colmap_to_flu.py`
+
+La conversión de posición está correctamente planteada:
+
+\\[ C_w=-R\_{w2c}^{T}t\_{w2c} \\]
+
+Y la conversión de orientación sigue esta secuencia:
+
+\\[ R\_{c2w}^{COLMAP}=R\_{w2c}^{T} \\]
+
+\\[ R\_{c2w}^{FLU}=R\_{align}R\_{c2w}^{COLMAP} \\]
+
+\\[ R\_{body2w}^{FLU} =R\_{c2w}^{FLU}R\_{body2camera} \\]
+
+En el código, `R_BODY_FROM_CAMERA` convierte vectores de coordenadas de cámara a coordenadas del cuerpo. Por eso se utiliza su transpuesta para obtener la orientación cuerpo-a-mundo.
+
+**La multiplicación tiene el sentido correcto**, suponiendo que `R_align` transforma vectores del mundo COLMAP al mundo físico FLU, como efectivamente hace la transformación estimada por Umeyama.
+
+También es correcto que la posición se obtenga del centro de cámara y se transforme mediante:
+
+\\[ p\_{FLU}=sR\_{align}C\_{COLMAP}+t\_{align} \\]
+
+Hay una distinción importante: el CSV contiene la orientación del cuerpo FLU, no la orientación óptica original de la cámara. La posición, por otro lado, sigue siendo el centro de cámara porque el código supone que no existe desplazamiento cámara-cuerpo.
+
+## **2. Revisión de&#x20;**`validate_poses.py`
+
+Este script **no invierte ni modifica el sentido de las poses**.
+
+- Lee los quaternions como `[qx, qy, qz, qw]`.
+- Comprueba su norma.
+- Calcula diferencias angulares usando el valor absoluto del producto punto, por lo que considera correctamente que \\(q\\) y \\(-q\\) representan la misma rotación.
+- Ordena temporalmente por vídeo y número de frame.
+- Añade `status` y `validation_reasons`.
+- Exporta `pose_validation_all.csv`.
+
+Por tanto, su función es exclusivamente diagnóstica. No convierte C2W a W2C ni modifica los valores de posición u orientación.
+
+## **3. Revisión de&#x20;**`split_dataset.py`
+
+Este script tampoco transforma las poses. Su función es seleccionar y organizar los datos.
+
+La conversión de nombres de columnas es:
+
+| `pose_validation_all.csv` | `poses_split.csv` |
+| ------------------------- | ----------------- |
+| `x_m`                     | `x`               |
+| `y_m`                     | `y`               |
+| `z_m`                     | `z`               |
+| `qx`, `qy`, `qz`, `qw`    | Se conservan      |
+| `image_name`              | Se conserva       |
+| `image_id`                | Se conserva       |
+
+Además:
+
+- Solo incluye imágenes cuyo estado final es `valid`.
+- Aplica las decisiones de `manual_review.txt`.
+- Asigna cada vídeo a `train` o `val`.
+- No normaliza, invierte ni recalcula los quaternions.
+- No modifica las posiciones.
+
+**Hay un detalle importante para v2_3:** `split_dataset.py` tiene `DEFAULT_DATASET_VERSION = "v2_2"`. Por tanto, debes ejecutar explícitamente:
+
+```
+python src/post_colmap/split_dataset.py --version v2_3
+```
+
+De lo contrario, podrías generar o sobrescribir accidentalmente el CSV de otra versión.

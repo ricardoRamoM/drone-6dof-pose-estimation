@@ -32,15 +32,15 @@ import cv2
 
 # Version del dataset usada si no se pasa --version por linea de comandos.
 # Cambia este valor para mover todas las salidas a otra version.
-DEFAULT_DATASET_VERSION = "v2_1"
+DEFAULT_DATASET_VERSION = "v3_1"
 
 # Raiz del dataset. Bajo ella se crea <version>/videos, <version>/frames y
 # <version>/frames_all.
 DATASET_ROOT = Path("dataset")
 
 # Valores por defecto de extraccion (sobreescribibles por CLI).
-DEFAULT_FPS = 2.0
-DEFAULT_CUT_MODE = "global"  # "global", "per-video"
+DEFAULT_FPS = 5.0
+DEFAULT_CUT_MODE = "per-video"  # "global", "per-video"
 DEFAULT_START_SECONDS = 4.0
 DEFAULT_END_SECONDS = 2.5
 

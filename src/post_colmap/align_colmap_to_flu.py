@@ -2,16 +2,21 @@
 # align_colmap_to_flu.py
 """Align COLMAP camera poses to the physical FLU frame and validate references.
 
-Default inputs:
-  results_colmap/v2_0/txt/images.txt
-  dataset/v2_0/colmap_reference_positions.txt
+Selección de versión:
+  - Cambia la constante DEFAULT_VERSION al inicio del archivo, o
+  - Pasa --version <vX_Y> en la línea de comandos (sobreescribe la constante).
 
-Default outputs (written to results_colmap/v2_0/alignment/):
-  poses_drone_FLU.csv
-  alignment_summary.txt
-  similarity_transform_colmap_to_FLU.txt
+Rutas derivadas de la versión:
+  results_colmap/<version>/sparse/0_txt/images.txt
+  dataset/<version>/colmap_reference_positions.txt
+  results_colmap/<version>/alignment/
 
-Coordinate conventions:
+Uso:
+  python src/post_colmap/align_colmap_to_flu.py --version v2_0
+  python src/post_colmap/align_colmap_to_flu.py                  # usa DEFAULT_VERSION
+  python src/post_colmap/align_colmap_to_flu.py --help
+
+Coordenadas:
   Physical world: FLU (X forward, Y left, Z up).
   COLMAP camera: X right, Y down, Z forward.
   COLMAP image quaternions are world-to-camera (qw, qx, qy, qz).
@@ -20,9 +25,6 @@ Coordinate conventions:
 The script estimates a proper 3D similarity transform (scale, rotation,
 translation) from all reference correspondences using Umeyama/Kabsch.
 It does not modify the original COLMAP reconstruction.
-
-python src/post_colmap/align_colmap_to_flu.py
-python src/post_colmap/align_colmap_to_flu.py --help
 """
 
 from __future__ import annotations
@@ -35,9 +37,22 @@ from pathlib import Path
 import numpy as np
 
 
-DEFAULT_IMAGES = Path("results_colmap/v2_2/sparse/0_txt/images.txt")
-DEFAULT_REFERENCES = Path("dataset/v2_2/colmap_reference_positions.txt")
-DEFAULT_OUTPUT = Path("results_colmap/v2_2/alignment")
+# ---------------------------------------------------------------------------
+# Selección de versión (constante editable)
+# ---------------------------------------------------------------------------
+DEFAULT_VERSION = "v3_1"
+DEFAULT_SPARSE_VERSION = "1_txt"
+
+def build_version_paths(version: str) -> tuple[Path, Path, Path]:
+    """Devuelve (images, references, output) para una versión dada."""
+    return (
+        Path(f"results_colmap/{version}/sparse/{DEFAULT_SPARSE_VERSION}/images.txt"),
+        Path(f"dataset/{version}/colmap_reference_positions.txt"),
+        Path(f"results_colmap/{version}/alignment"),
+    )
+
+
+DEFAULT_IMAGES, DEFAULT_REFERENCES, DEFAULT_OUTPUT = build_version_paths(DEFAULT_VERSION)
 
 # Maps camera-coordinate vector components [right, down, forward]
 # to body FLU components [forward, left, up].
@@ -241,23 +256,99 @@ def pose_row(name: str, image_id: int, position: np.ndarray, R_world_body: np.nd
         "yaw_deg": yaw,
     }
 
+def discover_versions() -> dict[str, dict[str, bool]]:
+    """Devuelve {version: {'images': bool, 'references': bool}} escaneando el árbol."""
+    versions: dict[str, dict[str, bool]] = {}
+
+    dataset_root = Path("dataset")
+    if dataset_root.is_dir():
+        for child in dataset_root.iterdir():
+            if child.is_dir() and child.name.startswith("v"):
+                versions.setdefault(child.name, {"images": False, "references": False})
+                versions[child.name]["references"] = (
+                    child / "colmap_reference_positions.txt"
+                ).is_file()
+
+    results_root = Path("results_colmap")
+    if results_root.is_dir():
+        for child in results_root.iterdir():
+            if child.is_dir() and child.name.startswith("v"):
+                versions.setdefault(child.name, {"images": False, "references": False})
+                versions[child.name]["images"] = (
+                    child / "sparse" / DEFAULT_SPARSE_VERSION / "images.txt"
+                ).is_file()
+
+    return versions
+
+
+def format_version_table(versions: dict[str, dict[str, bool]]) -> str:
+    if not versions:
+        return "  (no se encontró ninguna carpeta v* en dataset/ ni results_colmap/)"
+    lines = [f"  {'versión':<10} {'images.txt':<12} {'references.txt':<16}"]
+    for name in sorted(versions):
+        info = versions[name]
+        ok_i = "OK" if info["images"] else "FALTA"
+        ok_r = "OK" if info["references"] else "FALTA"
+        lines.append(f"  {name:<10} {ok_i:<12} {ok_r:<16}")
+    return "\n".join(lines)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Alinea las poses COLMAP al sistema físico FLU y valida referencias."
+        description=(
+            "Alinea las poses COLMAP al sistema físico FLU y valida referencias. "
+            f"Versión por defecto: {DEFAULT_VERSION}."
+        )
     )
-    parser.add_argument("--images", type=Path, default=DEFAULT_IMAGES)
-    parser.add_argument("--references", type=Path, default=DEFAULT_REFERENCES)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--version", type=str, default=None,
+        help="Versión del dataset (p. ej. v2_0, v2_3).")
+    parser.add_argument("--images", type=Path, default=None)
+    parser.add_argument("--references", type=Path, default=None)
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--list-versions", action="store_true",
+        help="Lista las versiones detectadas y sus archivos, y sale.")
     args = parser.parse_args()
 
-    if not args.images.is_file():
-        raise FileNotFoundError(f"No existe el archivo: {args.images}")
-    if not args.references.is_file():
-        raise FileNotFoundError(f"No existe el archivo: {args.references}")
+    if args.list_versions:
+        print("Versiones detectadas:")
+        print(format_version_table(discover_versions()))
+        return
 
-    images = read_colmap_images(args.images)
-    references = read_references(args.references)
+    version = args.version if args.version is not None else DEFAULT_VERSION
+    images_path, references_path, output_path = build_version_paths(version)
+
+    if args.images is not None:
+        images_path = args.images
+    if args.references is not None:
+        references_path = args.references
+    if args.output is not None:
+        output_path = args.output
+
+    # --- Errores con ayuda contextual ---
+    missing = []
+    if not images_path.is_file():
+        missing.append(f"  - images:     {images_path}")
+    if not references_path.is_file():
+        missing.append(f"  - references: {references_path}")
+    if missing:
+        raise FileNotFoundError(
+            f"Versión seleccionada: '{version}'.\n"
+            "No se encontraron los siguientes archivos:\n"
+            + "\n".join(missing)
+            + "\n\nVersiones disponibles en este repo:\n"
+            + format_version_table(discover_versions())
+            + f"\n\nPrueba:  python {Path(__file__).name} --version <version>\n"
+            f"o      python {Path(__file__).name} --list-versions"
+        )
+
+    print(f"Versión seleccionada: {version}")
+    print(f"  images:     {images_path}")
+    print(f"  references: {references_path}")
+    print(f"  output:     {output_path}")
+    
+
+    images = read_colmap_images(images_path)
+    references = read_references(references_path)
 
     common_names = [name for name in references if name in images]
     missing_names = [name for name in references if name not in images]
@@ -274,7 +365,7 @@ def main() -> None:
     residual_vectors = aligned_references - target
     errors = np.linalg.norm(residual_vectors, axis=1)
 
-    args.output.mkdir(parents=True, exist_ok=True)
+    output_path.mkdir(parents=True, exist_ok=True)
 
     drone_rows = []
     for name, record in images.items():
@@ -298,10 +389,10 @@ def main() -> None:
         "image_name", "image_id", "x_m", "y_m", "z_m",
         "qx", "qy", "qz", "qw", "roll_deg", "pitch_deg", "yaw_deg",
     ]
-    write_csv(args.output / "poses_drone_FLU.csv", pose_fields, drone_rows)
+    write_csv(output_path / "poses_drone_FLU.csv", pose_fields, drone_rows)
 
     np.savetxt(
-        args.output / "similarity_transform_colmap_to_FLU.txt",
+        output_path / "similarity_transform_colmap_to_FLU.txt",
         np.vstack([np.column_stack([scale * R_align, translation]), [0, 0, 0, 1]]),
         fmt="%.12f",
         header="Transformación homogénea: p_FLU = scale * R_align * p_COLMAP + translation",
@@ -317,8 +408,9 @@ def main() -> None:
     summary_lines = [
         "ALINEACIÓN COLMAP -> SISTEMA FÍSICO FLU",
         "======================================",
-        f"Archivo de imágenes: {args.images}",
-        f"Archivo de referencias: {args.references}",
+        f"Versión: {version}",
+        f"Archivo de imágenes: {images_path}",
+        f"Archivo de referencias: {references_path}",
         f"Imágenes registradas: {len(images)}",
         f"Referencias encontradas: {len(common_names)}/{len(references)}",
         f"Referencias faltantes: {', '.join(missing_names) if missing_names else 'ninguna'}",
@@ -349,11 +441,12 @@ def main() -> None:
         "Nota: los errores son residuales sobre las mismas referencias usadas para",
         "estimar la transformación; se recomienda validar con puntos independientes.",
     ]
-    (args.output / "alignment_summary.txt").write_text(
+    (output_path / "alignment_summary.txt").write_text(
         "\n".join(summary_lines) + "\n", encoding="utf-8"
     )
 
     print("\nALINEACIÓN Y EXPORTACIÓN COMPLETADAS")
+    print(f"Versión: {version}")
     print(f"Imágenes registradas: {len(images)}")
     print(f"Referencias utilizadas: {len(common_names)}/{len(references)}")
     print(f"Escala total: {scale:.9f} m/unidad COLMAP")
@@ -362,7 +455,7 @@ def main() -> None:
     print(f"Mediana: {median:.4f} m")
     print(f"Error máximo: {max_error:.4f} m ({common_names[max_index]})")
     print(f"det(R_align): {np.linalg.det(R_align):.9f}")
-    print(f"Resultados: {args.output.resolve()}")
+    print(f"Resultados: {output_path.resolve()}")
 
 
 if __name__ == "__main__":

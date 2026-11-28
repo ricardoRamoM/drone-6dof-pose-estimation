@@ -49,6 +49,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+import re
+
 # Constantes compartidas — fuente única de verdad en __init__.py.
 # NO las redefinas localmente: si las pisas, los tags y las líneas verdes
 # dejarán de estar sincronizados.
@@ -244,6 +246,151 @@ def _extract_training_time(run_dir: Path, history) -> float | None:
                     return found
 
     return None
+
+
+# ---------------------------------------------------------------------------
+# Carga de evaluaciones históricas de checkpoints
+# ---------------------------------------------------------------------------
+
+def _get_nested_metric(data, group, key):
+    """Obtiene una métrica de un JSON anidado o de formato plano."""
+
+    section = data.get(group, {})
+
+    if isinstance(section, dict) and key in section:
+        try:
+            return float(section[key])
+        except (TypeError, ValueError):
+            return None
+
+    # Compatibilidad con métricas almacenadas en formato plano.
+    flat_key = f"{group}_{key}"
+
+    if flat_key in data:
+        try:
+            return float(data[flat_key])
+        except (TypeError, ValueError):
+            return None
+
+    return None
+
+
+def load_run_checkpoint_evaluations(root_runs):
+    """
+    Carga las evaluaciones de checkpoints de todos los entrenamientos.
+
+    Busca:
+        run/checkpoint_evaluations/*/metrics.json
+
+    Devuelve una lista de diccionarios con:
+        experiment
+        checkpoint
+        epoch
+        is_best_model
+        position_mean_m
+        position_median_m
+        position_std_m
+        orientation_mean_deg
+        orientation_median_deg
+        orientation_std_deg
+
+    Los checkpoints best_model se conservan para la comparación
+    estadística, pero no se utilizan en las gráficas vs época.
+    """
+
+    checkpoint_rows = []
+
+    for run_dir in root_runs:
+
+        eval_dir = run_dir / "checkpoint_evaluations"
+
+        if not eval_dir.is_dir():
+            continue
+
+        metric_files = sorted(eval_dir.glob("*/metrics.json"))
+
+        for metrics_path in metric_files:
+
+            checkpoint_name = metrics_path.parent.name
+
+            is_best = checkpoint_name.lower() in (
+                "best_model",
+                "best",
+                "best_checkpoint",
+            )
+
+            match = re.search(r"epoch_(\d+)", checkpoint_name)
+
+            if match:
+                epoch = int(match.group(1))
+            else:
+                epoch = None
+
+            try:
+                data = json.loads(
+                    metrics_path.read_text(encoding="utf-8")
+                )
+            except Exception as exc:
+                print(
+                    f"[!] No se pudo leer {metrics_path}: {exc}"
+                )
+                continue
+
+            if not isinstance(data, dict):
+                continue
+
+            row = {
+                "experiment": run_dir.name,
+                "checkpoint": checkpoint_name,
+                "epoch": epoch,
+                "is_best_model": is_best,
+
+                "position_mean_m": _get_nested_metric(
+                    data, "position", "mean_m"
+                ),
+                "position_median_m": _get_nested_metric(
+                    data, "position", "median_m"
+                ),
+                "position_std_m": _get_nested_metric(
+                    data, "position", "std_m"
+                ),
+
+                "orientation_mean_deg": _get_nested_metric(
+                    data, "orientation", "mean_deg"
+                ),
+                "orientation_median_deg": _get_nested_metric(
+                    data, "orientation", "median_deg"
+                ),
+                "orientation_std_deg": _get_nested_metric(
+                    data, "orientation", "std_deg"
+                ),
+
+                "metrics_path": str(metrics_path),
+            }
+
+            checkpoint_rows.append(row)
+
+    if not checkpoint_rows:
+        print(
+            "[!] No se encontraron evaluaciones históricas "
+            "en checkpoint_evaluations/."
+        )
+        return []
+
+    print(
+        f"[✓] Evaluaciones de checkpoints cargadas: "
+        f"{len(checkpoint_rows)}"
+    )
+
+    experiments = sorted({
+        row["experiment"] for row in checkpoint_rows
+    })
+
+    print(
+        f"[✓] Entrenamientos con evaluaciones: {len(experiments)}"
+    )
+
+    return checkpoint_rows
 
 # ---------------------------------------------------------------------------
 # Resolución de runs por ID (E08, 08, run_08, nombre completo)
@@ -917,6 +1064,335 @@ def plot_training_times(summaries, out_path):
 
 
 # ---------------------------------------------------------------------------
+# Figura 15 — Media, mediana y desviación estándar
+# ---------------------------------------------------------------------------
+
+def plot_mean_median_std_comparison(run_metrics, out_path):
+    """
+    Compara media, mediana y desviación estándar de los errores
+    medios de validación registrados durante las épocas.
+
+    La desviación estándar corresponde a la variabilidad entre épocas.
+    """
+    experiments = []
+    position_stats = []
+    orientation_stats = []
+
+    for name, metrics in run_metrics.items():
+        pos = _safe(metrics.get("val_pos_mean"))
+        ori = _safe(metrics.get("val_ori_mean"))
+
+        if pos is None or ori is None:
+            continue
+
+        pos = pos[np.isfinite(pos)]
+        ori = ori[np.isfinite(ori)]
+
+        if pos.size == 0 or ori.size == 0:
+            continue
+
+        experiments.append(name)
+
+        position_stats.append([
+            np.mean(pos),
+            np.median(pos),
+            np.std(pos),
+        ])
+
+        orientation_stats.append([
+            np.mean(ori),
+            np.median(ori),
+            np.std(ori),
+        ])
+
+    if not experiments:
+        print("[!] No hay métricas suficientes para la comparación estadística.")
+        return
+
+    fig, axes = plt.subplots(2, 1, figsize=(max(12, len(experiments) * 1.2), 11))
+
+    colors = ["C0", "C1", "C2"]
+    labels = ["Media", "Mediana", "Desviación estándar"]
+
+    x = np.arange(len(experiments))
+    width = 0.24
+
+    for ax, stats, title, ylabel in (
+        (axes[0], position_stats, "Error de posición", "Error (m)"),
+        (axes[1], orientation_stats, "Error de orientación", "Error (°)"),
+    ):
+        stats = np.asarray(stats)
+
+        for i, (label, color) in enumerate(zip(labels, colors)):
+            bars = ax.bar(
+                x + (i - 1) * width,
+                stats[:, i],
+                width,
+                label=label,
+                color=color,
+            )
+
+            ax.bar_label(bars, fmt="%.3f", padding=2, fontsize=7)
+
+        ax.set_title(title)
+        ax.set_ylabel(ylabel)
+        ax.set_xticks(x)
+        ax.set_xticklabels(experiments, rotation=35, ha="right")
+        ax.grid(axis="y", alpha=0.3)
+        ax.legend()
+
+    fig.suptitle(
+        "Estadísticas de errores de validación entre épocas",
+        fontsize=14,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"[✓] Figura generada: {out_path}")
+
+# ---------------------------------------------------------------------------
+# Figuras 16 y 17 — Error vs época
+# ---------------------------------------------------------------------------
+
+def plot_position_error_vs_epoch(run_metrics, out_path):
+    """Compara el error medio de posición de validación por época."""
+
+    fig, ax = plt.subplots(figsize=(12, 6))
+    plotted = False
+
+    for name, metrics in run_metrics.items():
+        values = _safe(metrics.get("val_pos_mean"))
+
+        if values is None or values.size == 0 or np.all(np.isnan(values)):
+            continue
+
+        epochs = np.arange(1, len(values) + 1)
+
+        ax.plot(
+            epochs,
+            values,
+            label=name,
+            linewidth=1.6,
+        )
+        plotted = True
+
+    if not plotted:
+        plt.close(fig)
+        print("[!] Sin datos para la gráfica de posición.")
+        return
+
+    ax.set_title("Error medio de posición vs época")
+    ax.set_xlabel("Época")
+    ax.set_ylabel("Error medio de posición (m)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"[✓] Figura generada: {out_path}")
+
+def plot_orientation_error_vs_epoch(run_metrics, out_path):
+    """Compara el error medio de orientación de validación por época."""
+
+    fig, ax = plt.subplots(figsize=(12, 6))
+    plotted = False
+
+    for name, metrics in run_metrics.items():
+        values = _safe(metrics.get("val_ori_mean"))
+
+        if values is None or values.size == 0 or np.all(np.isnan(values)):
+            continue
+
+        epochs = np.arange(1, len(values) + 1)
+
+        ax.plot(
+            epochs,
+            values,
+            label=name,
+            linewidth=1.6,
+        )
+        plotted = True
+
+    if not plotted:
+        plt.close(fig)
+        print("[!] Sin datos para la gráfica de orientación.")
+        return
+
+    ax.set_title("Error medio de orientación vs época")
+    ax.set_xlabel("Época")
+    ax.set_ylabel("Error medio de orientación (°)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"[✓] Figura generada: {out_path}")
+
+def plot_checkpoint_metric(
+    checkpoint_rows,
+    metric,
+    ylabel,
+    title,
+    out_path,
+):
+    """
+    Grafica una métrica de todos los entrenamientos
+    en función de la época del checkpoint.
+
+    Cada entrenamiento tiene un color diferente.
+    """
+
+    valid_rows = [
+        row for row in checkpoint_rows
+        if row.get("epoch") is not None
+        and row.get(metric) is not None
+        and np.isfinite(row[metric])
+    ]
+
+    if not valid_rows:
+        print(f"[!] No hay datos válidos para {metric}.")
+        return False
+
+    experiments = sorted({
+        row["experiment"] for row in valid_rows
+    })
+
+    fig, ax = plt.subplots(figsize=(12, 7))
+
+    cmap = plt.get_cmap("tab20")
+
+    for idx, experiment in enumerate(experiments):
+
+        rows = [
+            row for row in valid_rows
+            if row["experiment"] == experiment
+        ]
+
+        rows.sort(key=lambda r: r["epoch"])
+
+        epochs = [
+            row["epoch"] for row in rows
+        ]
+
+        values = [
+            row[metric] for row in rows
+        ]
+
+        color = cmap(idx % 20)
+
+        ax.plot(
+            epochs,
+            values,
+            marker="o",
+            markersize=4,
+            linewidth=1.7,
+            color=color,
+            label=experiment,
+        )
+
+    ax.set_title(title)
+    ax.set_xlabel("Época del checkpoint")
+    ax.set_ylabel(ylabel)
+
+    ax.grid(True, alpha=0.3)
+
+    ax.legend(
+        fontsize=8,
+        loc="best",
+        ncol=2,
+    )
+
+    fig.tight_layout()
+
+    fig.savefig(
+        out_path,
+        dpi=150,
+        bbox_inches="tight",
+    )
+
+    plt.close(fig)
+
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Figura 18 — Position + Orientation vs época
+# ---------------------------------------------------------------------------
+
+def plot_pose_errors_vs_epoch(run_metrics, out_path):
+    """Muestra posición y orientación en dos paneles comparativos."""
+
+    fig, axes = plt.subplots(2, 1, figsize=(13, 10))
+
+    metrics_to_plot = (
+        (
+            axes[0],
+            "val_pos_mean",
+            "Error medio de posición vs época",
+            "Error de posición (m)",
+        ),
+        (
+            axes[1],
+            "val_ori_mean",
+            "Error medio de orientación vs época",
+            "Error de orientación (°)",
+        ),
+    )
+
+    for ax, key, title, ylabel in metrics_to_plot:
+        plotted = False
+
+        for name, metrics in run_metrics.items():
+            values = _safe(metrics.get(key))
+
+            if values is None or values.size == 0:
+                continue
+
+            valid = np.isfinite(values)
+
+            if not np.any(valid):
+                continue
+
+            epochs = np.arange(1, len(values) + 1)
+
+            ax.plot(
+                epochs[valid],
+                values[valid],
+                label=name,
+                linewidth=1.5,
+            )
+            plotted = True
+
+        ax.set_title(title)
+        ax.set_xlabel("Época")
+        ax.set_ylabel(ylabel)
+        ax.grid(True, alpha=0.3)
+
+        if plotted:
+            ax.legend(fontsize=8)
+        else:
+            ax.text(
+                0.5, 0.5,
+                "Sin datos disponibles",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+            )
+
+    fig.suptitle("Evolución de los errores de pose durante el entrenamiento")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"[✓] Figura generada: {out_path}")
+
+
+# ---------------------------------------------------------------------------
 # Sanity checks
 # ---------------------------------------------------------------------------
 
@@ -991,6 +1467,91 @@ def check_e13_e14(root_runs) -> str:
         lines.append("")
     return "\n".join(lines)
 
+
+def load_all_run_metrics(runs):
+    """
+    Carga las métricas históricas de todos los entrenamientos.
+
+    Utiliza history.json y las mismas funciones que analyze_run.py.
+    No realiza inferencia ni necesita checkpoints individuales.
+    """
+    run_metrics = {}
+
+    for run in runs:
+        try:
+            history = load_history(run)
+            metrics = get_metrics(history)
+
+            run_metrics[run.name] = metrics
+
+            print(f"[✓] Métricas cargadas: {run.name}")
+
+        except Exception as exc:
+            print(f"[!] No se pudieron cargar las métricas de {run.name}: {exc}")
+
+    return run_metrics
+
+
+def print_error_statistics(run_metrics):
+    """
+    Imprime estadísticas de los errores de validación de cada entrenamiento.
+
+    Las estadísticas se calculan sobre las métricas medias registradas
+    durante las épocas.
+
+    Std = desviación estándar entre épocas.
+    """
+
+    print("\n" + "=" * 110)
+    print("ERROR STATISTICS — TRAINING COMPARISON")
+    print("=" * 110)
+
+    header = (
+        f"{'Experiment':<25}"
+        f"{'Pos. Mean (m)':>15}"
+        f"{'Pos. Median (m)':>18}"
+        f"{'Pos. Std (m)':>15}"
+        f"{'Ori. Mean (deg)':>18}"
+        f"{'Ori. Median (deg)':>20}"
+        f"{'Ori. Std (deg)':>17}"
+    )
+
+    print(header)
+    print("-" * 110)
+
+    for name, metrics in run_metrics.items():
+
+        pos = _safe(metrics.get("val_pos_mean"))
+        ori = _safe(metrics.get("val_ori_mean"))
+
+        if pos is None or ori is None:
+            continue
+
+        pos = pos[np.isfinite(pos)]
+        ori = ori[np.isfinite(ori)]
+
+        if pos.size == 0 or ori.size == 0:
+            continue
+
+        pos_mean = np.mean(pos)
+        pos_median = np.median(pos)
+        pos_std = np.std(pos)
+
+        ori_mean = np.mean(ori)
+        ori_median = np.median(ori)
+        ori_std = np.std(ori)
+
+        print(
+            f"{name:<25}"
+            f"{pos_mean:>15.4f}"
+            f"{pos_median:>18.4f}"
+            f"{pos_std:>15.4f}"
+            f"{ori_mean:>18.4f}"
+            f"{ori_median:>20.4f}"
+            f"{ori_std:>17.4f}"
+        )
+
+    print("=" * 110 + "\n")
 
 # ---------------------------------------------------------------------------
 # Informe numérico
@@ -1111,6 +1672,12 @@ def main() -> None:
         print(f"[!] Solo hay 1 run tras filtrar ({runs[0].name}); "
               f"las comparativas serán triviales.")
 
+    # ---------------------------------------------------------
+    # Métricas históricas de todos los entrenamientos
+    # ---------------------------------------------------------
+
+    run_metrics = load_all_run_metrics(runs)
+
     # --exclude afecta a las figuras curadas EXCEPTO Fig1 (que necesita
     # E01/E03/E08 aunque estén excluidos del reporte).
     excluded_paths = set()
@@ -1135,6 +1702,8 @@ def main() -> None:
     if not summaries:
         print("[!] No hay runs válidos.")
         return
+
+    
 
     # --- Figuras genéricas ---
     plot_generic_val_loss(metrics_by_run, out_dir / "01_val_loss_compare.png")
@@ -1186,6 +1755,35 @@ def main() -> None:
         out_dir / "14_fig7_training_times.png",
     )
 
+    # ---------------------------------------------------------
+    # Nuevas gráficas de estadísticas y errores por época
+    # ---------------------------------------------------------
+
+    if run_metrics:
+
+        plot_mean_median_std_comparison(
+            run_metrics,
+            out_dir / "15_mean_median_std_comparison.png",
+        )
+
+        plot_position_error_vs_epoch(
+            run_metrics,
+            out_dir / "16_position_error_vs_epoch.png",
+        )
+
+        plot_orientation_error_vs_epoch(
+            run_metrics,
+            out_dir / "17_orientation_error_vs_epoch.png",
+        )
+
+        plot_pose_errors_vs_epoch(
+            run_metrics,
+            out_dir / "18_pose_errors_vs_epoch.png",
+        )
+
+    else:
+        print("[!] No hay métricas históricas para generar las figuras 15–18.")
+        
     # --- report.md consolidado ---
     lines = [
         "# Comparación de runs\n",
@@ -1268,6 +1866,17 @@ def main() -> None:
         ("12_fig5b_overfit_diagnostic.png", "FIG5b — Diagnóstico por run con líneas límite"),
         ("13_fig6_pair_compare.png",        "FIG6 — Comparación de 2 runs con umbral overfit"),
         ("14_fig7_training_times.png",      "FIG7 — Tiempos de ejecución (total y por época)"),
+        ("15_mean_median_std_comparison.png",
+        "Comparación de media, mediana y desviación estándar entre épocas."),
+
+        ("16_position_error_vs_epoch.png",
+        "Evolución del error medio de posición de validación."),
+
+        ("17_orientation_error_vs_epoch.png",
+        "Evolución del error medio de orientación de validación."),
+
+        ("18_pose_errors_vs_epoch.png",
+        "Comparación conjunta de los errores de posición y orientación."),
     ]:
         if (out_dir / fname).exists():
             lines.append(f"- `{fname}` — {desc}")
@@ -1279,6 +1888,11 @@ def main() -> None:
     print(f"    - Diagnóstico general: {out_dir / '12_fig5b_overfit_diagnostic.png'}")
     print(f"    - Par {pair[0]} vs {pair[1]}: {out_dir / '13_fig6_pair_compare.png'}")
     print(f"    - Tiempos: {out_dir / '14_fig7_training_times.png'}")
+
+    run_metrics = load_all_run_metrics(runs)
+    # Mostrar estadísticas en terminal
+    if run_metrics: 
+        print_error_statistics(run_metrics)
 
 
 if __name__ == "__main__":

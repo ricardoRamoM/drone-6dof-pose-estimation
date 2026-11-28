@@ -2,18 +2,28 @@
 # validate_poses.py — Validate COLMAP-derived drone poses in FLU coordinates.
 """Validate COLMAP-derived drone poses expressed in the physical FLU frame.
 
-Input:
-    results_colmap/v2_0/alignment/poses_drone_FLU.csv
+Selección de versión:
+  - Cambia la constante DEFAULT_VERSION al inicio del archivo, o
+  - Pasa --version <vX_Y> en la línea de comandos (sobreescribe la constante).
+  - --input sigue disponible para rutas manuales y tiene prioridad.
 
-Outputs (written beside the input unless --output-dir is supplied):
-    pose_validation_all.csv
-    pose_validation_summary.txt
+Rutas derivadas de la versión:
+  results_colmap/<version>/alignment/poses_drone_FLU.csv   (entrada)
+  results_colmap/<version>/alignment/                      (salida por defecto)
+
+Uso:
+  python src/post_colmap/validate_poses.py --version v2_2
+  python src/post_colmap/validate_poses.py                 # usa DEFAULT_VERSION
+  python src/post_colmap/validate_poses.py --help
+
+Outputs (escritos junto al input, salvo --output-dir):
+  pose_validation_all.csv
+  pose_validation_summary.txt
+  manual_review.txt
 
 The validator does not modify the source CSV. Spatial limits and temporal
 thresholds are diagnostic defaults; adjust them to the actual flight volume
 and plausible Bebop motion before treating flags as ground truth.
-
-python src/post_colmap/validate_poses.py
 """
 
 from __future__ import annotations
@@ -27,9 +37,34 @@ import numpy as np
 import pandas as pd
 
 
-DEFAULT_INPUT = (
-    "results_colmap/v2_2/alignment/poses_drone_FLU.csv"
-)
+# ---------------------------------------------------------------------------
+# Selección de versión (constante editable)
+# ---------------------------------------------------------------------------
+DEFAULT_VERSION = "v3_1"
+
+
+def build_version_input(version: str) -> Path:
+    """Devuelve la ruta al CSV de poses alineadas para una versión dada."""
+    return Path(f"results_colmap/{version}/alignment/poses_drone_FLU.csv")
+
+
+DEFAULT_INPUT = build_version_input(DEFAULT_VERSION)
+
+
+def discover_aligned_versions() -> list[tuple[str, Path]]:
+    """Escanea results_colmap/v*/alignment/ y devuelve las versiones con CSV."""
+    found: list[tuple[str, Path]] = []
+    root = Path("results_colmap")
+    if not root.is_dir():
+        return found
+    for child in sorted(root.iterdir()):
+        if not (child.is_dir() and child.name.startswith("v")):
+            continue
+        csv = child / "alignment" / "poses_drone_FLU.csv"
+        if csv.is_file():
+            found.append((child.name, csv))
+    return found
+
 
 REQUIRED_COLUMNS = [
     "image_name", "x_m", "y_m", "z_m", "qx", "qy", "qz", "qw"
@@ -51,11 +86,26 @@ FRAME_PATTERN = re.compile(r"^(?P<video>.+)_frame_(?P<frame>\d+)\.(jpg|jpeg|png)
 MANUAL_REVIEW_NAME = "manual_review.txt"
 ALLOWED_STATUSES = {"valid", "suspicious", "invalid"}
 
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Validate aligned drone poses in FLU coordinates."
+        description=(
+            "Validate aligned drone poses in FLU coordinates. "
+            f"Versión por defecto: {DEFAULT_VERSION}."
+        )
     )
-    parser.add_argument("--input", default=DEFAULT_INPUT, help="Input pose CSV.")
+    parser.add_argument(
+        "--version", type=str, default=None,
+        help=(
+            "Versión del dataset (p. ej. v2_0, v2_2). "
+            f"Si se omite, se usa DEFAULT_VERSION='{DEFAULT_VERSION}'. "
+            "Las rutas se derivan de la versión."
+        ),
+    )
+    parser.add_argument(
+        "--input", default=None,
+        help="Ruta manual al CSV de poses (tiene prioridad sobre --version).",
+    )
     parser.add_argument(
         "--output-dir", default=None,
         help="Output directory. Default: same directory as the input CSV."
@@ -117,6 +167,7 @@ def percentile_summary(values: pd.Series) -> str:
         f"p99={q.loc[0.99]:.4f}, max={clean.max():.4f}"
     )
 
+
 def load_review_overrides(path: Path) -> dict[str, str]:
     """Lee un manual_review.txt ya existente para preservar decisiones del usuario."""
     if not path.is_file():
@@ -154,7 +205,6 @@ def write_manual_review(path: Path, df: pd.DataFrame) -> None:
 
     suspicious_df = df[df["status"] == "suspicious"].sort_values("image_name")
 
-    # Detalle de cada suspicious, en bloque de comentarios al principio.
     detail_lines = ["# ---- Detalle ----"]
     for _, row in suspicious_df.iterrows():
         detail_lines.append(
@@ -164,7 +214,6 @@ def write_manual_review(path: Path, df: pd.DataFrame) -> None:
         )
     detail_lines.append("#")
 
-    # Una línea por imagen, tabulada: <image_name>\t<status>
     entry_lines: list[str] = []
     for name in suspicious_df["image_name"]:
         status = existing.get(name, "suspicious")
@@ -184,19 +233,46 @@ def write_manual_review(path: Path, df: pd.DataFrame) -> None:
         encoding="utf-8",
     )
 
+
 def main() -> int:
     args = parse_args()
-    input_path = Path(args.input).expanduser()
+
+    # Resolver versión / input
+    if args.input is not None:
+        version: str | None = None
+        input_path = Path(args.input).expanduser()
+    else:
+        version = args.version if args.version is not None else DEFAULT_VERSION
+        input_path = build_version_input(version).expanduser()
+
     if not input_path.is_file():
-        raise FileNotFoundError(
-            f"No encuentro el CSV:\n  {input_path}\n"
-            "Comprueba --input o ejecuta el script desde la raíz del repositorio."
-        )
+        available = discover_aligned_versions()
+        if available:
+            hint = (
+                "\n\nVersiones con poses_drone_FLU.csv detectadas:\n"
+                + "\n".join(f"  {v}  ->  {p}" for v, p in available)
+                + f"\n\nPrueba:  python {Path(__file__).name} --version {available[-1][0]}"
+            )
+        else:
+            hint = (
+                "\n\nNo se encontró ningún poses_drone_FLU.csv bajo "
+                "results_colmap/*/alignment/.\n"
+                "Ejecuta primero align_colmap_to_flu.py para la versión deseada."
+            )
+        raise FileNotFoundError(f"No encuentro el CSV:\n  {input_path}{hint}")
+
     if args.fps <= 0:
         raise ValueError("--fps debe ser mayor que cero.")
 
     output_dir = Path(args.output_dir).expanduser() if args.output_dir else input_path.parent
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    print(
+        f"Versión: {version}" if version is not None
+        else "Versión: (ruta manual vía --input)"
+    )
+    print(f"  input:      {input_path}")
+    print(f"  output_dir: {output_dir}")
 
     df = pd.read_csv(input_path)
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
@@ -313,9 +389,12 @@ def main() -> int:
     output = df.drop(columns=["source_row"])
     output.to_csv(output_dir / "pose_validation_all.csv", index=False)
 
+    version_line = f"Versión: {version}" if version is not None else "Versión: (ruta manual)"
+
     lines = [
         "VALIDACIÓN DE POSES COLMAP — SISTEMA FLU",
         "=" * 58,
+        version_line,
         f"Archivo de entrada: {input_path}",
         f"FPS usado para dt: {args.fps:g}",
         f"Total de poses: {len(df)}",
@@ -366,6 +445,7 @@ def main() -> int:
         "Archivos generados:",
         "  pose_validation_all.csv",
         "  pose_validation_summary.txt",
+        f"  {MANUAL_REVIEW_NAME}",
     ]
     (output_dir / "pose_validation_summary.txt").write_text(
         "\n".join(lines) + "\n", encoding="utf-8"

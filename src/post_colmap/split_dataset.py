@@ -24,31 +24,54 @@ ROOT = Path(__file__).resolve().parents[2]
 DATASET_ROOT = ROOT / "dataset"
 RESULTS_ROOT = ROOT / "results_colmap"
 
-DEFAULT_DATASET_VERSION = "v2_2"
+DEFAULT_DATASET_VERSION = "v3_1"
 
-VIDEO_SPLITS = {
-    "train": {
-        "bebop_002_train",
-        "bebop_003_train",
-        "bebop_004_train",
-        "bebop_005_train",
-        "bebop_test_001",
-        "bebop_test_002",
-        "bebop_test_003",
-        "bebop_test_005",
-        "bebop_test_006",
-        "bebop_test_007",
-        "bebop_test_009",
-        "bebop_test_011",
-        "ref_frame",
+SPLITS_BY_VERSION: dict[str, dict[str, set[str]]] = {
+    "v3_1": {
+        "train": {
+            "bebop_002_train",
+            "bebop_003_train",
+            "bebop_004_train",
+            "bebop_005_train",
+            "ref_frame",
+        },
+        "val": {
+            "bebop_001_val",
+        },
     },
-    "val": {
-        "bebop_001_val",
-        "bebop_test_004",
-        "bebop_test_008",
-        "bebop_test_010",
+    # añade aquí "v2_0", "v2_2", "v2_3" ... cuando los tengas
+    "v2_3": {
+        "train": {
+            "bebop_002_train",
+            "bebop_003_train",
+            "bebop_004_train",
+            "bebop_005_train",
+            "bebop_test_001",
+            "bebop_test_002",
+            "bebop_test_003",
+            "bebop_test_005",
+            "bebop_test_006",
+            "bebop_test_007",
+            "bebop_test_009",
+            "bebop_test_011",
+            "ref_frame",
+        },
+        "val": {
+            "bebop_001_val",
+            "bebop_test_004",
+            "bebop_test_008",
+            "bebop_test_010",
+        },
     },
 }
+
+def _get_splits(version: str) -> dict[str, set[str]]:
+    if version not in SPLITS_BY_VERSION:
+        raise ValueError(
+            f"Versión desconocida: {version!r}. "
+            f"Disponibles: {sorted(SPLITS_BY_VERSION)}"
+        )
+    return SPLITS_BY_VERSION[version]
 
 VALID_STATUS = "valid"
 ALLOWED_STATUSES = {"valid", "suspicious", "invalid"}
@@ -130,23 +153,30 @@ def load_review_overrides(path: Path) -> dict[str, str]:
     return overrides
 
 
-def _compile_video_patterns() -> dict[tuple[str, str], re.Pattern]:
+def _compile_video_patterns(
+    version: str = DEFAULT_DATASET_VERSION,
+) -> dict[tuple[str, str], re.Pattern]:
     """Un regex precompilado por vídeo: acepta `<v>_frame_<i>` y `<v>_<i>`."""
+    splits = _get_splits(version)
     return {
         (split_name, video): re.compile(
             rf"{re.escape(video)}(?:_frame)?_\d+\.(?:jpg|jpeg|png)",
             re.IGNORECASE,
         )
-        for split_name, videos in VIDEO_SPLITS.items()
+        for split_name, videos in splits.items()
         for video in videos
     }
 
 
 _VIDEO_PATTERNS = _compile_video_patterns()
 
-def _build_video_patterns(strict: bool) -> list[tuple[tuple[str, str], re.Pattern]]:
+def _build_video_patterns(
+    strict: bool,
+    version: str = DEFAULT_DATASET_VERSION,
+) -> list[tuple[tuple[str, str], re.Pattern]]:
     """Un regex por vídeo. En modo laxo acepta `<v>_frame_1` y `<v>_frame1`;
     en modo estricto exige siempre `_` delante del índice."""
+    splits = _get_splits(version)
     sep = "_" if strict else "_?"
     patterns = [
         (
@@ -156,7 +186,7 @@ def _build_video_patterns(strict: bool) -> list[tuple[tuple[str, str], re.Patter
                 re.IGNORECASE,
             ),
         )
-        for split_name, videos in VIDEO_SPLITS.items()
+        for split_name, videos in splits.items()
         for video in videos
     ]
     # Más largo primero: evita que un vídeo prefijo de otro (p.ej. "ref"
@@ -275,7 +305,7 @@ def split_dataset(
 
     if unassigned:
         raise ValueError(
-            "Hay imágenes válidas sin asignación. Revisa nombres y VIDEO_SPLITS:\n  - "
+            "Hay imágenes válidas sin asignación. Revisa nombres y SPLITS_BY_VERSION:\n  - "
             + "\n  - ".join(sorted(unassigned))
         )
     if not output_rows:
@@ -320,7 +350,12 @@ def split_dataset(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default=DEFAULT_DATASET_VERSION)
+    parser.add_argument(
+        "--version",
+        default=DEFAULT_DATASET_VERSION,
+        choices=sorted(SPLITS_BY_VERSION),
+        help="Versión del dataset (afecta a los splits train/val).",
+    )
     parser.add_argument("--input", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument(
