@@ -1,84 +1,112 @@
 # Drone 6-DoF Pose Estimation
 
-Estimación monocular de la pose 6-DoF de la cámara de un dron Parrot Bebop 2 a partir de una sola imagen, usando aprendizaje profundo (PyTorch) y etiquetas obtenidas con reconstrucciones Structure-from-Motion de COLMAP.
+Estimación monocular de la pose 6-DoF de la cámara de un dron Parrot Bebop 2 a partir de una sola imagen, utilizando aprendizaje profundo (PyTorch) y etiquetas de pose obtenidas mediante reconstrucciones Structure-from-Motion (SfM) con COLMAP.
 
 | Información | Detalle |
 |---|---|
 | **Institución** | Instituto Nacional de Astrofísica, Óptica y Electrónica (INAOE) |
-| **Periodo** | 1 de septiembre – 27 de noviembre de 2026 |
+| **Periodo de prácticas** | 1 de septiembre – 27 de noviembre de 2026 |
 | **Autor** | Ricardo Ramos Morales |
 | **Asesor** | Dr. José Martínez Carranza |
 | **Plataforma** | Parrot Bebop 2 |
-| **Última actualización** | 11 de noviembre de 2026 |
+| **Última actualización** | 28 de noviembre de 2026 |
 
-> Este README explica **qué es el proyecto y cómo usar el repositorio**. El avance por periodo está en `Progress_Report.md` y el historial técnico detallado de experimentos en `Technical_Advances.md`.
+> Este README funciona como punto de entrada al proyecto: describe su objetivo, pipeline, estructura y principales instrucciones de uso. La documentación detallada se encuentra en [`docs/reports/`](docs/reports/).
 
 ---
 
-## 1. ¿Qué hace el proyecto?
+## 1. Objetivo del proyecto
 
-Dada una imagen RGB de la cámara frontal del Bebop 2 en un entorno interior, el modelo regresa:
+Desarrollar un sistema capaz de estimar la pose tridimensional de la cámara frontal de un dron Parrot Bebop 2 utilizando una sola imagen RGB capturada en un entorno interior.
+
+El sistema estima seis grados de libertad (6-DoF):
+
+- **Posición:** coordenadas X, Y y Z.
+- **Orientación:** representada mediante un cuaternión.
+
+La salida del modelo tiene la siguiente estructura:
 
 ```text
 [x, y, z, qx, qy, qz, qw]
 ```
 
-- **Posición** `x, y, z` en metros, en el marco físico **FLU** (Forward–Left–Up) con origen en la esquina del espacio donde se juntan las redes.
-- **Orientación** como cuaternión unitario (`q` y `-q` representan la misma rotación; la pérdida y las métricas lo respetan).
+La posición se expresa en metros y utiliza el sistema de coordenadas físico **FLU (Forward–Left–Up)**.
 
-Durante la inferencia final el modelo **solo recibe la imagen**: no usa odometría, GPS ni sensores externos. Esos recursos solo sirven en desarrollo para comparar y validar.
+Durante la inferencia, el modelo recibe únicamente una imagen. No depende de GPS, odometría ni sensores externos de posicionamiento.
 
-> **Alcance:** la pose estimada es la de la **cámara**. Todavía no se aplica la transformación cámara→cuerpo del dron, así que no debe afirmarse que la salida es la pose calibrada del centro del Bebop.
+> **Alcance:** la pose estimada corresponde a la cámara del dron, no al centro del cuerpo del Bebop. Todavía no se aplica la transformación extrínseca cámara-cuerpo.
 
 ---
 
-## 2. Pipeline
+## 2. Pipeline general
 
 ```text
-Videos Bebop 2 (5 recorridos) + 15 fotos de referencia con posición medida
-        │
-        ▼
-Extracción de frames (~2 FPS, recortes por video)
-        │
-        ▼
-COLMAP (características → matching → SfM)  →  poses de cámara (escala arbitraria)
-        │
-        ▼
-Alineación de similitud 3D (Umeyama/SVD) con las 15 referencias  →  metros, marco FLU
-        │
-        ▼
-Validación de poses (válidas / sospechosas / inválidas)
-        │
-        ▼
-Split por secuencia completa (train / val)  →  poses_split.csv
-        │
-        ▼
-Dataset + DataLoader PyTorch  →  Regresor de pose  →  Evaluación
+Videos capturados con Parrot Bebop 2
+                 │
+                 ▼
+         Extracción de imágenes
+                 │
+                 ▼
+       Reconstrucción 3D con COLMAP
+                 │
+                 ▼
+       Estimación de poses de cámara
+                 │
+                 ▼
+       Alineación con referencias físicas
+              (Umeyama / SVD)
+                 │
+                 ▼
+       Conversión al sistema físico FLU
+                 │
+                 ▼
+       Validación y preparación del dataset
+                 │
+                 ▼
+          Separación train / val
+                 │
+                 ▼
+         Dataset y DataLoader PyTorch
+                 │
+                 ▼
+          Entrenamiento del modelo
+                 │
+                 ▼
+        Evaluación y análisis de resultados
 ```
 
-Las etiquetas vienen de COLMAP, por lo que **no son ground truth independiente**: la red aprende también los errores de la reconstrucción.
+Las etiquetas utilizadas para entrenar los modelos proceden de reconstrucciones COLMAP. Por tanto, no constituyen ground truth independiente y pueden contener errores derivados de la reconstrucción y alineación.
 
-> **Historial de datasets:** una primera ronda (`v1_0`, 12 videos) se descartó porque no había distancias físicas para fijar la escala en COLMAP y el ambiente donde se capturó cambió. Se rehízo como `v2_0` (5 videos + 15 referencias medidas). Todos los resultados de este repositorio usan `v2_0`.
+El proyecto ha pasado por distintas versiones del dataset y diferentes enfoques de estimación de pose. Para conocer los procedimientos de reconstrucción y preparación de la versión más reciente, consulta el documento de workflow de COLMAP y dataset.
 
 ---
 
-## 3. Estado actual (11 nov 2026)
+## 3. Estado del proyecto
+
+El proyecto contempla dos líneas principales de trabajo:
+
+- **Preparación geométrica:** reconstrucción 3D, alineación física, validación de poses y generación de datasets.
+- **Estimación mediante aprendizaje profundo:** implementación, entrenamiento, evaluación y comparación de arquitecturas de regresión de pose.
+
+Durante el desarrollo se implementó inicialmente un baseline basado en ResNet-18 y posteriormente se realizaron experimentos con MapNet.
+
+Los resultados de entrenamiento, configuraciones y comparaciones se documentan por separado para mantener un historial reproducible.
 
 | Componente | Estado |
 |---|---|
-| Dataset `v2_0` (captura, frames, referencias) | Completado |
-| Reconstrucción COLMAP | Completada: 1,189 / 1,314 imágenes registradas (~90.5 %) |
-| Alineación COLMAP → FLU | Implementada (escala 0.394834 m/unidad, RMSE 3D 2.68 cm sobre las propias referencias) |
-| Pipeline de entrenamiento ResNet-18 | Implementado, 14 experimentos (E01–E14) |
-| Herramientas de análisis de entrenamientos | Implementadas |
-| Mejor baseline | **E08** (val_loss 0.1182, error medio de posición ≈ 37.7 cm, angular ≈ 8.8°) |
-| Arquitectura siguiente (PoseNet o evolución) | En investigación |
+| Captura y extracción de imágenes | Implementadas |
+| Reconstrucción 3D mediante COLMAP | Implementada |
+| Alineación COLMAP → FLU | Implementada |
+| Validación de poses | Implementada |
+| Preparación de datasets | Implementada |
+| Baseline ResNet-18 | Implementado y evaluado |
+| Pipeline de entrenamiento MapNet | Implementado y evaluado |
+| Análisis y comparación de experimentos | Implementados |
 | Evaluación en test independiente | Pendiente |
-| Integración ROS Noetic | Pendiente |
+| Transformación cámara → cuerpo del dron | Pendiente |
+| Integración con ROS Noetic | Pendiente |
 
-**Resumen:** tras 14 entrenamientos con ResNet-18 (batch, learning rate, semilla, épocas, scheduler, early stopping y weight decay) la validación dejó de mejorar y se observó sobreajuste. El 10 de noviembre, con los asesores, se decidió detener los ajustes sobre ResNet-18 e investigar PoseNet y sus evoluciones.
-
-**Matiz importante:** PoseNet es una CNN que regresa `[x, y, z, qx, qy, qz, qw]` con un backbone (GoogLeNet), así que el modelo actual ya es, en esencia, un PoseNet con backbone ResNet-18. Las evoluciones cambian sobre todo la función de pérdida, la arquitectura y las restricciones geométricas. Por eso el primer experimento será probar la pérdida con pesos aprendibles (PoseNet2) sobre el mismo ResNet-18, para saber si el backbone es realmente el problema.
+Para consultar los resultados concretos de cada versión del dataset y los experimentos, revisa los documentos correspondientes en `docs/reports/`.
 
 ---
 
@@ -86,130 +114,187 @@ Las etiquetas vienen de COLMAP, por lo que **no son ground truth independiente**
 
 ```text
 drone-6dof-pose-estimation/
-├── dataset/                      # fuera de Git
-│   └── v2_0/
-│       ├── frames_all/           # imágenes planas usadas por el Dataset
-│       ├── poses_split.csv       # poses FLU + columna split
-│       └── colmap_reference_positions.txt
-├── results_colmap/               # fuera de Git
-│   └── v2_0/alignment/
-│       ├── poses_drone_FLU.csv
-│       ├── pose_validation_all.csv
-│       └── similarity_transform_colmap_to_FLU.txt
-├── outputs_nn/                   # fuera de Git (checkpoints e historiales)
-│   └── resnet18/<run>/{best_model.pth, history.json, run_info.json, val_predictions.csv}
-├── analysis/                     # reportes y figuras generadas
+│
+├── dataset/                       # Datasets (fuera de Git)
+│
+├── results_colmap/                # Reconstrucciones y alineaciones (fuera de Git)
+│
+├── outputs_nn/                    # Checkpoints e historiales (fuera de Git)
+│
+├── analysis/                      # Reportes y figuras generadas
+│
+├── docs/
+│   └── reports/
+│       ├── COLMAP_AND_DATASET_V3_WORKFLOW.md
+│       ├── Progress_Report.md
+│       ├── Technical_Advances.md
+│       └── Training_Experiments_Summary.md
+│
 ├── src/
-│   ├── pre_colmap/extract_frames.py
+│   ├── pre_colmap/
 │   ├── post_colmap/
-│   │   ├── filter/filter_colmap_reconstruction.py
-│   │   ├── align_colmap_to_flu.py
-│   │   ├── split_dataset.py
-│   │   └── validate_poses.py
-│   ├── neuralNetwork/{dataset.py, model.py, train.py, train_2.py, test_resnet18.py}
-│   └── analysis_nn/{__init__.py, analyze_run.py, compare_runs.py}
+│   ├── neuralNetwork/
+│   └── analysis_nn/
+│
 ├── requirements.txt
 └── README.md
 ```
 
-`dataset/`, `outputs_nn/` y `results_colmap/` ocupan mucho espacio y se mantienen fuera de Git. Verifica el contenido real de tu copia antes de asumir que todas las rutas existen.
+**Nota:** `dataset/`, `results_colmap/` y `outputs_nn/` contienen información que puede ocupar bastante espacio y se mantienen fuera de Git. Su disponibilidad depende de la configuración local del entorno de trabajo.
 
 ---
 
-## 5. Entorno
+## 5. Entorno de ejecución
 
-| Componente | Especificación |
-|---|---|
-| Equipo | HP Pavilion 15-cw1xxx, AMD Ryzen 5 3500U, 24 GB RAM |
-| GPU | Radeon Vega 8 integrada (sin CUDA); entrenamiento en **CPU** |
-| SO / Python | Ubuntu 24.04 / 3.12.3 |
-| PyTorch | 2.14.1+cu130 (reportado en el entorno local) |
-| COLMAP | 3.9.1 (sin CUDA) |
+El proyecto utiliza Python y PyTorch para el desarrollo y entrenamiento de los modelos.
+
+Las dependencias principales se encuentran en:
+
+```text
+requirements.txt
+```
+
+Para preparar un entorno virtual:
 
 ```bash
 cd ~/drone-6dof-pose-estimation
+
+python3 -m venv .venv
 source .venv/bin/activate
+
+pip install --upgrade pip
 pip install -r requirements.txt
-python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
+
+Para comprobar la instalación de PyTorch:
+
+```bash
+python -c "import torch; print('PyTorch:', torch.__version__); print('CUDA disponible:', torch.cuda.is_available())"
+```
+
+La disponibilidad de CUDA depende del hardware, los controladores y la versión de PyTorch instalada.
 
 ---
 
-## 6. Uso
+## 6. Uso del repositorio
 
-### 6.1 Extraer frames
+Los scripts principales se encuentran organizados en `src/`.
+
+### 6.1 Extracción de imágenes
+
 ```bash
-python src/pre_colmap/extract_frames.py --fps 2 --cut-mode per-video
+python src/pre_colmap/extract_frames.py --help
 ```
-Usa `--clean-output` solo si quieres borrar los `.jpg` existentes.
 
-### 6.2 Alinear poses COLMAP al marco FLU
+Permite consultar los argumentos disponibles para extraer frames de los videos originales.
+
+### 6.2 Procesamiento de poses
+
+Los scripts de `src/post_colmap/` permiten realizar las operaciones posteriores a la reconstrucción, como:
+
+- Alineación de poses COLMAP al sistema físico FLU.
+- Filtrado de reconstrucciones.
+- Validación de poses.
+- Separación de datos.
+
+Consulta la ayuda de cada script antes de ejecutarlo.
+
+### 6.3 Entrenamiento
+
+Los modelos y scripts de entrenamiento se encuentran en:
+
+```text
+src/neuralNetwork/
+```
+
+Antes de iniciar un entrenamiento, consulta los argumentos disponibles:
+
 ```bash
-python src/post_colmap/align_colmap_to_flu.py
+python src/neuralNetwork/train.py --help
 ```
-Genera `results_colmap/v2_0/alignment/poses_drone_FLU.csv`.
 
-### 6.3 Entrenar
+La configuración exacta depende de la arquitectura, versión del dataset y experimento que se quiera reproducir.
+
+### 6.4 Análisis de experimentos
+
+Las herramientas de análisis se encuentran en:
+
+```text
+src/analysis_nn/
+```
+
+Permiten generar reportes individuales y comparaciones de entrenamientos.
+
+Consulta los argumentos disponibles mediante:
+
 ```bash
-# Prueba corta
-python src/neuralNetwork/train_2.py --epochs 2 --seed 42 --run-tag smoke_test
-
-# Configuración de referencia (E08)
-python src/neuralNetwork/train_2.py --epochs 80 --batch-size 8 --lr 1e-4 --seed 42 \
-    --early-stopping-patience 0
-
-# Scheduler + early stopping + weight decay (E14)
-python src/neuralNetwork/train_2.py --epochs 120 --batch-size 8 --lr 1e-4 --seed 42 \
-    --weight-decay 1e-4 --early-stopping-patience 50 --run-tag e14_wd
+python -m src.analysis_nn.analyze_run --help
+python -m src.analysis_nn.compare_runs --help
 ```
-Cada ejecución crea `outputs_nn/resnet18/<version>_run_NN_.../`. Confirma los argumentos con `--help`. Nota: `train_2.py` siempre crea un scheduler `ReduceLROnPlateau`; E01–E11 no tenían scheduler (su history no registra LR), así que antes de reproducir E08 con este script conviene verificar con qué script y configuración se entrenó realmente.
 
-### 6.4 Analizar entrenamientos
-```bash
-python -m src.analysis_nn.analyze_run --all outputs_nn/resnet18
-python -m src.analysis_nn.compare_runs outputs_nn/resnet18
-```
-Producen curvas de pérdida, errores de posición y orientación, learning rate, gap de generalización, dashboards por run, `all_reports.md` y figuras comparativas.
+Los comandos anteriores corresponden a las herramientas del pipeline ResNet-18; el análisis de MapNet dispone de sus propias herramientas dentro de su repositorio.
 
 ---
 
-## 7. Representación y métricas
+## 7. Representación de pose y métricas
 
-- **Pérdida:** `L = MSE(posición normalizada) + (1 − |q_pred · q_real|)`, con pesos 1:1. La posición se normaliza con media/desviación calculadas **solo con train**.
-- **Error de posición:** distancia euclidiana en metros.
-- **Error angular:** `2·arccos(|q_pred · q_real|)` en grados.
-- **Entrada:** 224 × 224 con normalización ImageNet; ResNet-18 preentrenada con capa final de 7 salidas.
-- **Optimizador:** Adam (no AdamW). El `weight_decay` de E14 es L2 dentro de Adam.
+La pose se representa mediante tres coordenadas de posición y un cuaternión de orientación:
+
+```text
+[x, y, z, qx, qy, qz, qw]
+```
+
+Las métricas principales utilizadas durante la evaluación son:
+
+| Métrica | Descripción |
+|---|---|
+| Error de posición | Distancia euclidiana entre posición estimada y referencia, en metros. |
+| Error angular | Diferencia angular entre los cuaterniones estimado y de referencia, en grados. |
+| Loss de entrenamiento | Función objetivo utilizada para optimizar el modelo. |
+| Loss de validación | Pérdida calculada sobre imágenes no utilizadas durante el entrenamiento. |
+
+La implementación específica de la función de pérdida y las configuraciones de entrenamiento dependen de la arquitectura utilizada.
 
 ---
 
 ## 8. Limitaciones conocidas
 
-1. La validación es **una sola secuencia** (`bebop_001_val`); no demuestra generalización a otras rutas, iluminación o entornos.
-2. El conjunto de **test independiente** aún no está definido ni evaluado.
-3. Los residuos de alineación (RMSE 2.68 cm) usan las mismas 15 referencias del ajuste; **no son validación independiente**.
-4. Las etiquetas son estimaciones de COLMAP.
-5. Los mejores errores de posición y orientación por run provienen de épocas distintas; no describen un único checkpoint.
+1. Las etiquetas de pose proceden de reconstrucciones COLMAP y no son mediciones independientes de ground truth.
+2. La alineación física utiliza referencias medidas en el entorno; los residuos calculados sobre las mismas referencias empleadas para ajustar la transformación no representan una validación independiente.
+3. La capacidad de generalización debe comprobarse mediante trayectorias y conjuntos de prueba independientes.
+4. La pose estimada corresponde a la cámara y todavía no se ha aplicado la transformación extrínseca cámara-cuerpo.
+5. Los resultados de distintas versiones del dataset y configuraciones experimentales no deben compararse directamente sin controlar las imágenes evaluadas, las etiquetas y las métricas.
 
 ---
 
-## 9. Próximos pasos
+## 9. Documentación
 
-- [ ] Reproducir un PoseNet/PoseLSTM en PyTorch sobre una escena de 7-Scenes (p. ej. Chess) y verificar que el error se acerque al del artículo.
-- [ ] Siguiente candidato: MapNet (pérdida relativa entre imágenes de una secuencia); AtLoc, ACE o MS-Transformer solo si lo anterior funciona. 
-- [ ] Adaptar la variante elegida a `v2_0`.
-- [ ] Comparar contra E08 con el mismo split, etiquetas y métricas.
-- [ ] Evaluar los checkpoints candidatos de ResNet-18 sobre exactamente las mismas imágenes de validación.
-- [ ] Definir y evaluar un conjunto de test independiente.
-- [ ] Medir latencia de inferencia y tamaño del modelo.
-- [ ] Probar inferencia offline e integración ROS Noetic si el tiempo lo permite.
+La documentación detallada del proyecto se encuentra en `docs/reports/`.
 
----
-
-## 10. Documentación relacionada
-
-| Documento | Propósito |
+| Documento | Contenido |
 |---|---|
-| `README.md` | Explicar el proyecto y el funcionamiento del repositorio. |
-| `Progress_Report.md` | Actividades y logros para evaluar el avance. |
-| `Technical_Advances.md` | Historial técnico detallado de experimentos y desarrollos. |
+| [COLMAP_AND_DATASET_V3_WORKFLOW.md](docs/reports/COLMAP_AND_DATASET_V3_WORKFLOW.md) | Procedimiento de reconstrucción con COLMAP 4.2.1 y preparación del dataset v3: instalación, reconstrucción, registro, generación de poses y validación. |
+| [Progress_Report.md](docs/reports/Progress_Report.md) | Resumen del avance general del proyecto, actividades realizadas y resultados alcanzados durante las prácticas. |
+| [Technical_Advances.md](docs/reports/Technical_Advances.md) | Desarrollo técnico del proyecto, implementaciones, decisiones, problemas encontrados y soluciones. |
+| [Training_Experiments_Summary.md](docs/reports/Training_Experiments_Summary.md) | Historial de entrenamientos MapNet, configuraciones, métricas, checkpoints y comparaciones entre experimentos. |
+
+---
+
+## 10. Próximos pasos
+
+- [ ] Evaluar los modelos sobre un conjunto de prueba independiente.
+- [ ] Comparar sistemáticamente las arquitecturas y configuraciones candidatas.
+- [ ] Analizar la generalización sobre nuevas trayectorias.
+- [ ] Incorporar la transformación extrínseca entre cámara y cuerpo del dron.
+- [ ] Medir latencia de inferencia y tamaño de los modelos.
+- [ ] Explorar la integración del estimador con ROS Noetic.
+
+---
+
+## 11. Autor
+
+**Ricardo Ramos Morales**  
+Ingeniería en Robótica y Telecomunicaciones  
+Universidad de las Américas Puebla (UDLAP)
+
+Proyecto desarrollado durante las prácticas profesionales en el Instituto Nacional de Astrofísica, Óptica y Electrónica (INAOE), bajo la asesoría del Dr. José Martínez Carranza.

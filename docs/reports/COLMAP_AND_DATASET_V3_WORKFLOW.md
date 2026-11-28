@@ -282,12 +282,9 @@ Para analizar el modelo:
     --path /data/drone-6dof-pose-estimation/results_colmap/v3_0/sparse/0
 ```
 
-**Resultados numéricos:** en el registro disponible de esta sesión se
-confirmó que el mapper generó un único modelo, `sparse/0`, y que el
-dataset de entrada tenía 6,475 imágenes. No se conserva aquí una salida
-final completa de `model_analyzer` para v3_0; por eso no se atribuyen a
-v3_0 cifras de imágenes registradas, puntos 3D o error de reproyección
-que no estén verificadas.
+La salida de `model_analyzer` se conserva en la sección 2.5, donde se documentan las características principales de la reconstrucción, incluyendo el número de imágenes registradas, puntos 3D, observaciones, longitud media de las pistas y error medio de reproyección.
+
+Por lo tanto, los resultados de la reconstrucción sí están documentados y pueden utilizarse como referencia para futuras comparaciones.
 
 ### 2.7. Convención de poses del modelo v3_0
 

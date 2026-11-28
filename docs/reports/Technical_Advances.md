@@ -1,7 +1,7 @@
 # Technical Advances — Historial técnico del proyecto
 
 **Proyecto:** `drone-6dof-pose-estimation` · **Autor:** Ricardo Ramos Morales · **Asesor:** Dr. José Martínez Carranza · **INAOE**
-**Periodo:** 1 sep – 27 nov 2026 · **Última actualización:** 11 de noviembre de 2026
+**Periodo:** 1 sep – 27 nov 2026 · **Última actualización:** 28 de noviembre de 2026
 
 > Registro técnico acumulativo. Las secciones nuevas se añaden al final de cada bloque y las entradas no se borran; si algo cambia, se anota la corrección con fecha.
 
@@ -384,3 +384,421 @@ python src/post_colmap/split_dataset.py --version v2_3
 ```
 
 De lo contrario, podrías generar o sobrescribir accidentalmente el CSV de otra versión.
+
+---
+
+## 11. Revisión del pipeline de generación y validación de poses
+
+Durante la adaptación del primer repositorio se revisó el flujo completo que transforma las poses de COLMAP en etiquetas listas para entrenamiento.
+
+### 11.1 Flujo de procesamiento
+
+```text
+COLMAP images.txt
+       │
+       ▼
+align_colmap_to_flu.py
+       │
+       ▼
+poses_drone_FLU.csv
+       │
+       ▼
+validate_poses.py
+       │
+       ▼
+pose_validation_all.csv
+       │
+       ▼
+split_dataset.py
+       │
+       ▼
+poses_split.csv
+```
+
+La revisión permitió confirmar qué transformaciones se aplican en cada etapa y cuáles son únicamente operaciones de diagnóstico o selección.
+
+### 11.2 Conversión de las poses COLMAP a FLU
+
+COLMAP almacena las poses de las imágenes como transformaciones World-to-Camera (W2C). A partir de la rotación y traslación de cada imagen se recupera el centro de cámara en coordenadas del mundo:
+
+\[
+C_w=-R_{w2c}^{T}t_{w2c}
+\]
+
+La orientación Camera-to-World (C2W) se obtiene mediante:
+
+\[
+R_{c2w}^{COLMAP}=R_{w2c}^{T}
+\]
+
+Posteriormente, se aplica la rotación de alineación entre el marco de COLMAP y el marco físico FLU:
+
+\[
+R_{c2w}^{FLU}=R_{align}R_{c2w}^{COLMAP}
+\]
+
+Para expresar la orientación del cuerpo en lugar de la orientación óptica de la cámara, se aplica la transformación entre ambos marcos:
+
+\[
+R_{body2w}^{FLU}
+=
+R_{c2w}^{FLU}R_{body2camera}
+\]
+
+La posición se transforma mediante la similitud estimada con Umeyama:
+
+\[
+p_{FLU}=sR_{align}C_{COLMAP}+t_{align}
+\]
+
+La revisión confirmó que las multiplicaciones son coherentes con las convenciones implementadas, suponiendo que `R_align` transforma coordenadas del mundo COLMAP al mundo FLU.
+
+**Distinción importante:** las orientaciones exportadas corresponden al cuerpo expresado en FLU, mientras que las posiciones corresponden al centro de la cámara. No se aplica una traslación extrínseca cámara-cuerpo; por tanto, las etiquetas no representan necesariamente el centro físico del dron.
+
+### 11.3 Validación y generación del split
+
+Se revisaron `validate_poses.py` y `split_dataset.py`.
+
+`validate_poses.py`:
+- Interpreta los cuaterniones en orden `[qx, qy, qz, qw]`.
+- Comprueba la norma de los cuaterniones.
+- Calcula diferencias angulares considerando la equivalencia entre \(q\) y \(-q\).
+- Ordena las imágenes temporalmente por secuencia.
+- Añade estados y razones de validación, sin invertir ni recalcular las poses.
+- Exporta `pose_validation_all.csv`.
+
+`split_dataset.py`:
+- Selecciona las imágenes según su estado final y las decisiones de revisión manual.
+- Asigna las secuencias completas a train o validation.
+- Renombra las columnas de posición de `x_m`, `y_m`, `z_m` a `x`, `y`, `z`.
+- Conserva los cuaterniones y las poses sin modificar su sentido.
+- Exporta `poses_split.csv`.
+
+Se identificó que el valor predeterminado de `DEFAULT_DATASET_VERSION` en `split_dataset.py` era `v2_2`. Para procesar otra versión debe indicarse explícitamente, por ejemplo:
+
+```bash
+python src/post_colmap/split_dataset.py --version v2_3
+```
+
+Esto evita generar accidentalmente el split de una versión distinta de la que se está procesando.
+
+---
+
+## 12. Transición de ResNet-18 a MapNet
+
+### 12.1 Motivación
+
+Después de los experimentos E01–E14, se dejó de priorizar el ajuste de hiperparámetros de ResNet-18. El problema no parecía resolverse aumentando el número de épocas o modificando ligeramente la regularización.
+
+La siguiente línea de trabajo fue adaptar MapNet, una arquitectura que incorpora información de poses relativas entre imágenes, además de la supervisión de pose absoluta.
+
+Esta formulación resulta apropiada para los datos del proyecto porque las imágenes proceden de secuencias de video y tienen un orden temporal conocido.
+
+### 12.2 Adaptación del repositorio
+
+Se trabajó con el repositorio MapNet/GeoMapNet en una estación Dell Precision 7780 con GPU NVIDIA RTX 3500 Ada de 12 GB de VRAM.
+
+El entorno de experimentación utiliza:
+- Ubuntu 24.04.
+- Conda, entorno `mapnet-py311`.
+- PyTorch 2.4.0 y torchvision 0.19.0, según la configuración documentada del entorno.
+- Runtime CUDA 12.1 en el entorno de PyTorch.
+- GPU RTX 3500 Ada.
+
+Se adaptó el cargador de datos para trabajar con las secuencias del Parrot Bebop 2 y las etiquetas generadas por el primer repositorio.
+
+A diferencia del entrenamiento inicial de ResNet-18, realizado en CPU sobre una laptop sin CUDA disponible, esta etapa permitió ejecutar los experimentos de MapNet utilizando aceleración GPU.
+
+### 12.3 Experimentos sobre `v2_0`
+
+Se realizaron experimentos iniciales con MapNet sobre el dataset `v2_0`.
+
+El cargador de MapNet no utiliza directamente todas las imágenes como muestras independientes: las organiza en clips para construir las relaciones entre poses. Por ello, los conteos de imágenes y clips no son intercambiables.
+
+| Conjunto | Imágenes registradas en el cargador | Clips |
+|---|---:|---:|
+| Train | 856 | 776 |
+| Validation | 304 | 284 |
+
+En una evaluación común de 264 imágenes:
+- La configuración con `weight_decay = 1e-4` obtuvo el menor error medio de posición reportado: 0.6515 m.
+- La configuración de 500 épocas obtuvo la menor mediana de posición: 0.5096 m.
+- El baseline presentó un error angular medio de 17.457° y una mediana de 9.257°.
+
+También se evaluó un checkpoint identificado como `checkpoint_1880_flu` sobre 284 imágenes:
+- Error medio de posición: 0.607 m.
+- Mediana de posición: 0.514 m.
+- RMSE de posición: 0.779 m.
+- Percentil 95 de posición: 1.565 m.
+- Error angular medio: 14.33°.
+- Mediana angular: 8.51°.
+- Percentil 95 angular: 55.51°.
+
+Estos resultados corresponden a evaluaciones concretas y no deben combinarse directamente con los resultados de otras versiones del dataset.
+
+### 12.4 Experimentos sobre `v2_2` y `v2_3`
+
+Posteriormente se generaron nuevas versiones del dataset y se realizaron experimentos adicionales.
+
+Los resultados resumidos disponibles son:
+
+| Dataset | Configuración | Error medio de posición | Error angular medio |
+|---|---|---:|---:|
+| `v2_3` | Baseline | 0.35 m | 12.89° |
+| `v2_3` | 500 épocas | 0.33 m | 10.93° |
+| `v2_3` | LR = 5e-5 | 0.38 m | 12.73° |
+| `v2_3` | Weight decay = 1e-4 | 0.37 m | 12.02° |
+| `v2_2` | Baseline | 0.40 m | 10.96° |
+| `v2_2` | Weight decay = 1e-4 | 0.40 m | 11.38° |
+| `v2_2` | Weight decay = 1e-4, 2000 épocas | 0.35 m | 8.39° |
+
+Los resultados de `v2_2` y `v2_3` deben interpretarse considerando que se utilizaron convenciones de pose diferentes: `v2_2` está documentado como WTC y `v2_3` como CTW. No es correcto atribuir todas las diferencias exclusivamente a la arquitectura o a los hiperparámetros.
+
+En `v2_3`, la configuración de 500 épocas presentó el menor error medio de posición entre las configuraciones resumidas. En `v2_2`, el entrenamiento extendido con weight decay obtuvo los menores errores medios reportados para esa versión.
+
+### 12.5 Análisis de entrenamientos
+
+Se desarrolló y utilizó `analyze_mapnet_runs.py` para consolidar los resultados de los entrenamientos.
+
+El análisis trabaja con los registros y evaluaciones disponibles, y permite:
+- Comparar las curvas de validación entre experimentos.
+- Consultar las métricas de posición y orientación.
+- Analizar errores por imagen.
+- Comparar checkpoints cuando se solicita explícitamente su evaluación.
+- Generar tablas y figuras de comparación.
+
+Se buscó mantener un conjunto reducido de visualizaciones útiles para comparar los entrenamientos, incluyendo la evolución de `val_loss`, los errores de posición y orientación y la relación entre ambas métricas.
+
+---
+
+## 13. Actualización del pipeline de reconstrucción: COLMAP 4.2.1 y dataset v3
+
+### 13.1 Motivación y adaptación del entorno
+
+Se migró la reconstrucción fotogramétrica a COLMAP 4.2.1, compilado desde código fuente para habilitar las funciones CUDA disponibles en la estación de trabajo.
+
+La compilación se realizó desde:
+
+```text
+/data/research/colmap-4.2.1
+```
+
+y el ejecutable quedó instalado en:
+
+```text
+/opt/colmap-4.2.1/bin/colmap
+```
+
+Características principales del entorno:
+- Dell Precision 7780.
+- NVIDIA RTX 3500 Ada con 12 GB de VRAM.
+- CUDA Toolkit 12.0.140.
+- Arquitectura CUDA 89.
+- GCC/G++ 12.4.
+- Compilación Release mediante CMake y Ninja.
+- Caspar habilitado para las operaciones de bundle adjustment.
+- ONNX deshabilitado debido a un problema al descargar ONNX Runtime 1.30.0.
+
+La nueva reconstrucción tomó aproximadamente 12 horas, frente a más de 40 horas de la primera reconstrucción realizada en la laptop. La nueva versión procesó un conjunto considerablemente mayor de imágenes.
+
+Esta diferencia es una mejora práctica importante, pero no constituye un benchmark controlado: cambiaron tanto el hardware y la configuración de COLMAP como el conjunto de datos.
+
+### 13.2 Dataset `v3_0`
+
+La versión `v3_0` contiene cinco secuencias y un total de 6,475 imágenes:
+
+| Secuencia | Imágenes |
+|---|---:|
+| `bebop_001_val` | 1,621 |
+| `bebop_002_train` | 821 |
+| `bebop_003_train` | 1,106 |
+| `bebop_004_train` | 1,336 |
+| `bebop_005_train` | 1,591 |
+| **Total** | **6,475** |
+
+Todas las imágenes tienen resolución de 856 × 480 píxeles y comparten una cámara COLMAP `SIMPLE_RADIAL`.
+
+La reconstrucción utilizó:
+- Extracción de características SIFT con GPU 0 y máximo de 8,192 características.
+- Emparejamiento exhaustivo SIFT mediante GPU 0.
+- Mapeador incremental.
+- Caspar como backend para las operaciones de bundle adjustment local y global.
+
+El modelo se guardó en:
+
+```text
+results_colmap/v3_0/sparse/0
+```
+
+No se conserva en el registro actual una salida completa de `model_analyzer` para `v3_0`; por ello, no se atribuyen a esa versión conteos finales de imágenes registradas o puntos 3D que no estén documentados.
+
+### 13.3 Extensión a `v3_1`: incorporación de referencias físicas
+
+La versión `v3_1` parte de la reconstrucción de `v3_0`. Se copiaron la base de datos y el modelo sparse, y se incorporaron 15 fotografías de referencia con posiciones físicas conocidas.
+
+Las imágenes se encuentran en:
+
+```text
+dataset/v3_1/frames/ref/
+```
+
+Las posiciones físicas se registraron en:
+
+```text
+dataset/v3_1/colmap_reference_positions.txt
+```
+
+También se preparó `images_to_register.txt` con los nombres de las referencias que debían incorporarse al modelo.
+
+Se extrajeron características SIFT para las 15 referencias utilizando la cámara existente, con ID 1. La base de datos resultante contiene 6,490 imágenes: las 6,475 originales y las 15 referencias adicionales.
+
+Se detectaron keypoints en 6,474 imágenes; las 15 referencias nuevas cuentan con keypoints y descriptores. En 16 imágenes anteriores no se encontraron keypoints.
+
+### 13.4 Emparejamiento e incorporación de referencias
+
+Se ejecutó emparejamiento exhaustivo mediante GPU. El proceso tomó aproximadamente 3.426 minutos.
+
+El número de geometrías verificadas en la base de datos pasó de 20,959,575 a 21,056,805, un incremento de 97,230 pares.
+
+Posteriormente, `image_registrator` incorporó las referencias al modelo existente y generó el modelo:
+
+```text
+results_colmap/v3_1/sparse/1
+```
+
+Se mantuvieron fijos los parámetros intrínsecos de cámara durante el ajuste y se ejecutó bundle adjustment global con un máximo de 50 iteraciones. El modelo original `sparse/0` se conservó sin modificaciones.
+
+### 13.5 Resultados de la reconstrucción `v3_1`
+
+La salida de `model_analyzer` para el modelo final fue:
+
+| Métrica | Resultado |
+|---|---:|
+| Rigs | 1 |
+| Cameras | 1 |
+| Frames | 6,313 |
+| Registered frames | 6,313 |
+| Images | 6,313 |
+| Registered images | 6,313 |
+| Points 3D | 732,602 |
+| Observations | 5,671,413 |
+| Mean track length | 7.741465 |
+| Mean observations per image | 898.370505 |
+| Mean reprojection error | 1.000006 px |
+
+Se exportó el modelo a formato TXT en:
+
+```text
+results_colmap/v3_1/sparse/1_txt
+```
+
+y se verificó que las 15 referencias estuvieran presentes en el modelo exportado.
+
+Es importante distinguir las 6,490 imágenes existentes en la base de datos de las 6,313 imágenes registradas en el modelo final. No todas las imágenes de la base de datos terminaron formando parte del modelo.
+
+### 13.6 Alineación de `v3_1` al marco FLU
+
+Se utilizó `src/post_colmap/align_colmap_to_flu.py` para alinear el modelo final con las posiciones físicas de referencia.
+
+El proceso:
+1. Lee las poses WTC exportadas por COLMAP.
+2. Recupera el centro de cámara.
+3. Estima la transformación de similitud mediante Umeyama.
+4. Convierte las posiciones al marco FLU.
+5. Convierte las orientaciones al marco de cuerpo FLU.
+6. Exporta las poses en `poses_drone_FLU.csv`.
+
+Resultados:
+
+| Métrica | Valor |
+|---|---:|
+| Imágenes registradas | 6,313 |
+| Referencias utilizadas | 15/15 |
+| Escala | 0.424743100 m/unidad COLMAP |
+| MAE 3D | 0.0216 m |
+| RMSE 3D | 0.0244 m |
+| Mediana del error | 0.0182 m |
+| Error máximo | 0.0484 m |
+| Referencia con error máximo | `ref_frame_00004.jpg` |
+| Determinante de `R_align` | 1 |
+
+Los residuos de alineación se calcularon sobre las mismas 15 referencias utilizadas para estimar la transformación. Por tanto, el RMSE de 2.44 cm representa el ajuste sobre esas referencias y no una validación independiente.
+
+El archivo `poses_drone_FLU.csv` incluye:
+- Nombre e ID de imagen.
+- Posición en metros: `x_m`, `y_m`, `z_m`.
+- Cuaternión: `qx`, `qy`, `qz`, `qw`.
+- Ángulos de Euler: roll, pitch y yaw.
+
+Se mantiene la misma limitación geométrica del pipeline anterior: la posición representa el centro de cámara y no se aplica una traslación extrínseca al centro del cuerpo del dron.
+
+### 13.7 Validación y split del dataset `v3_1`
+
+La validación automática de las 6,313 poses produjo:
+
+| Estado | Cantidad |
+|---|---:|
+| Válidas | 6,293 |
+| Sospechosas | 20 |
+| Inválidas | 0 |
+| **Total** | **6,313** |
+
+Se utilizaron umbrales de 2 FPS, velocidad lineal máxima de 3 m/s y velocidad angular máxima de 240°/s, además de límites espaciales definidos para el entorno.
+
+Algunas poses fueron marcadas por saltos temporales o por encontrarse ligeramente fuera de los límites espaciales. Por ejemplo, se detectaron saltos de aproximadamente 6.03 m/s entre algunos frames de `bebop_002`. Las referencias físicas también pueden aparecer como sospechosas por no formar parte de una trayectoria temporal continua.
+
+Posteriormente se aplicó una revisión manual mediante `manual_review.txt`, con 41 decisiones registradas. El resultado final fue:
+
+| Estado final | Cantidad |
+|---|---:|
+| Válidas | 6,291 |
+| Inválidas | 22 |
+| **Total** | **6,313** |
+
+El split quedó organizado de la siguiente manera:
+
+| Split | Imágenes |
+|---|---:|
+| Train | 4,718 |
+| Validation | 1,573 |
+| **Total** | **6,291** |
+
+La secuencia `bebop_001_val` se asignó exclusivamente a validation. Las secuencias `bebop_002_train` a `bebop_005_train` y las referencias se asignaron a train. No se comparten videos entre ambos conjuntos.
+
+El manifiesto final se encuentra en:
+
+```text
+dataset/v3_1/poses_split.csv
+```
+
+### 13.8 Estado del pipeline v3
+
+Al cierre de esta actualización se completaron:
+- Reconstrucción con COLMAP 4.2.1.
+- Incorporación de 15 referencias físicas.
+- Registro de referencias mediante `image_registrator`.
+- Exportación del modelo COLMAP a TXT.
+- Alineación de posiciones y orientaciones al marco FLU.
+- Validación automática y revisión manual.
+- Generación del split train/validation.
+
+El dataset `v3_1` está preparado para utilizarse en experimentos de aprendizaje profundo. Los resultados de entrenamiento sobre esta versión deben documentarse por separado; no se consideran resultados obtenidos por el simple hecho de haber completado la reconstrucción y el split.
+
+---
+
+## 14. Estado técnico al cierre de las prácticas
+
+Al 27 de noviembre de 2026, el proyecto cuenta con dos líneas principales de trabajo:
+
+1. **Primer repositorio:** captura y preparación de datos, reconstrucción COLMAP, alineación a FLU, validación de poses y generación de archivos de etiquetas.
+2. **Segundo repositorio:** entrenamiento y análisis de modelos de estimación de pose, comenzando con ResNet-18 y continuando con MapNet.
+
+Los avances más importantes fueron:
+- Implementación y análisis de 14 experimentos ResNet-18 sobre `v2_0`.
+- Identificación de limitaciones de generalización y sobreajuste en el baseline.
+- Adaptación de MapNet para utilizar las secuencias del Bebop 2.
+- Ejecución de experimentos sobre `v2_0`, `v2_2` y `v2_3`.
+- Migración de la reconstrucción a COLMAP 4.2.1 con soporte CUDA.
+- Generación y preparación del dataset `v3_1`, con 6,291 poses incluidas en el split final.
+
+Quedan como trabajo futuro la evaluación de MapNet sobre `v3_1`, la validación independiente de la alineación mediante referencias no utilizadas en el ajuste, la definición de la transformación extrínseca cámara-cuerpo, la medición de latencia de inferencia y la integración con ROS/Bebop.
